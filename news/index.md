@@ -2,6 +2,8 @@
 
 ## corridoR 0.2.0
 
+CRAN release: 2026-10-22
+
 - The package description no longer starts with “Tools for”, and file
   formats are no longer quoted (CRAN request).
 
