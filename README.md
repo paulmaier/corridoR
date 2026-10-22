@@ -2,6 +2,7 @@
 
 <!-- badges: start -->
 [![R-CMD-check](https://github.com/paulmaier/corridoR/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/paulmaier/corridoR/actions/workflows/R-CMD-check.yaml)
+[![CRAN status](https://www.r-pkg.org/badges/version/corridoR)](https://CRAN.R-project.org/package=corridoR)
 <!-- badges: end -->
 
 **Migration corridors and genetic range shifts from landscape genetic data.**
@@ -32,7 +33,13 @@ which predicted upslope range shifts in the Yosemite toad:
 
 ## Installation
 
-Install the development version from GitHub:
+Install the released version from CRAN:
+
+```r
+install.packages("corridoR")
+```
+
+or the development version from GitHub:
 
 ```r
 # install.packages("pak")
