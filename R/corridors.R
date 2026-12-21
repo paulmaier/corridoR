@@ -91,7 +91,8 @@ accumulated_cost <- function(tr, sites, id = "site", filename = "") {
   })
   out <- terra::rast(layers)
   names(out) <- rownames(xy)
-  if (nzchar(filename)) out <- terra::writeRaster(out, filename, overwrite = TRUE)
+  # one band per site, stored band by band, so reading one site does not decode them all
+  if (nzchar(filename)) out <- terra::writeRaster(out, filename, overwrite = TRUE, gdal = "INTERLEAVE=BAND")
   out
 }
 
@@ -193,7 +194,13 @@ check_pairs <- function(pairs, ids) {
 
 surface_length <- function(line, dem) {
   co <- sf::st_coordinates(line)[, 1:2, drop = FALSE]
+  if (nrow(co) < 2) return(0)                     # both sites in one cell
   z <- terra::extract(dem, co)[, 1]
-  z[is.na(z)] <- stats::approx(seq_along(z), z, seq_along(z), rule = 2)$y[is.na(z)]
+  ok <- !is.na(z)
+  if (sum(ok) >= 2) {
+    z[!ok] <- stats::approx(seq_along(z), z, seq_along(z), rule = 2)$y[!ok]
+  } else {
+    z[] <- 0                                       # too little elevation along the path: planar length
+  }
   sum(sqrt(diff(co[, 1])^2 + diff(co[, 2])^2 + diff(z)^2))
 }

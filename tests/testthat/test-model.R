@@ -51,3 +51,64 @@ test_that("cross-validation keeps both directions of a pair in one fold", {
   expect_true(all(tapply(f, key, function(v) length(unique(v))) == 1))
   expect_length(unique(f), 3)
 })
+
+test_that("cross-validation by site keeps held-out sites out of training", {
+  sites <- sprintf("s%02d", 1:12)
+  pr <- t(combn(sites, 2))
+  d <- data.frame(from = c(pr[, 1], pr[, 2]), to = c(pr[, 2], pr[, 1]))
+  set.seed(4)
+  f <- pair_folds(d, 4, block = "site")
+  sf <- attr(f, "site_fold")
+  key <- paste(pmin(d$from, d$to), pmax(d$from, d$to))
+  expect_true(all(tapply(f, key, function(v) length(unique(v))) == 1))   # both directions together
+  expect_true(all(f == sf[, 1] | f == sf[, 2]))                           # tested in a fold of one of its sites
+  for (k in 1:4) {
+    tr <- fold_train(f, k)
+    held <- unique(c(d$from[sf[, 1] == k], d$to[sf[, 2] == k]))
+    expect_false(any(d$from[tr] %in% held | d$to[tr] %in% held))        # no held-out site in training
+    expect_false(any(tr & f == k))
+  }
+  expect_error(pair_folds(data.frame(x = 1:5), 2, block = "site"), "from")
+  expect_error(pair_folds(d, 20, block = "site"), "at least as many sites")
+})
+
+test_that("fit_connectivity cross-validates by site", {
+  skip_if_not_installed("Cubist")
+  set.seed(5)
+  sites <- sprintf("s%02d", 1:15)
+  pr <- t(combn(sites, 2))
+  d <- data.frame(from = pr[, 1], to = pr[, 2], snow = rnorm(nrow(pr)), dist = runif(nrow(pr)))
+  y <- 0.03 * d$snow + 0.05 * d$dist + rnorm(nrow(d), sd = 0.005)
+  m <- fit_connectivity(d, y, list(climate = "snow"), committees = 1, neighbors = 0, folds = 5,
+                        block = "site")
+  expect_equal(m$block, "site")
+  expect_false(anyNA(m$cv_pred))
+  expect_gt(m$best$Rsquared, 0.5)
+  expect_output(print(m), "by site")
+})
+
+test_that("extrapolation flags features outside the fitted range", {
+  skip_if_not_installed("Cubist")
+  set.seed(4)
+  n <- 200
+  d <- data.frame(from = paste0("a", 1:n), to = paste0("b", 1:n), snow = rnorm(n), dist = runif(n))
+  d$runoff <- d$snow + rnorm(n, sd = 0.2)
+  d$temp <- -d$snow + rnorm(n, sd = 0.5)
+  y <- 0.03 * d$snow + 0.05 * d$dist + rnorm(n, sd = 0.005)
+  m <- fit_connectivity(d, y, list(climate = c("snow", "runoff", "temp")),
+                        committees = 1, neighbors = 0, folds = 5)
+  e0 <- extrapolation(m, d)                       # the data the model was fit to
+  expect_named(e0, c("from", "to", "outside", "beyond", "feature"))
+  expect_equal(nrow(e0), n)
+  expect_true(all(e0$outside == 0))
+  expect_true(all(is.na(e0$feature)))
+  e1 <- extrapolation(m, transform(d, dist = dist + 10))
+  expect_true(all(e1$outside > 0))
+  expect_true(all(e1$feature == "dist"))
+  expect_true(all(e1$beyond > 5))                 # about ten times the fitted range of dist
+  expect_equal(unname(attr(e1, "features")["dist"]), 1)
+  expect_equal(predict(m, d), stats::predict(m$fit, corridoR:::project_features(m, d)[, m$vars, drop = FALSE],
+                                             neighbors = m$neighbors))
+  m$train_range <- NULL
+  expect_error(extrapolation(m, d), "earlier version")
+})

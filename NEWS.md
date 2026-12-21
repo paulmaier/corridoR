@@ -1,3 +1,25 @@
+# corridoR (development version)
+
+* New `extrapolation()` reports, for each pair of a forecast, the share of
+  the model's features that fall outside the range of the data the model was
+  fit to, how far the furthest one lies outside it, and which feature that
+  is. A forecast for such a pair rests on extrapolation, so map the result or
+  set those pairs apart before interpreting a forecast. Models record the
+  range of their data from this version on; refit earlier ones to use it.
+
+* `fit_connectivity()` and `select_bandwidth()` gain `block = "site"`, which
+  cross-validates by site: each fold leaves a share of the sites out of
+  training, with every pair that involves them, and predicts those pairs.
+  This estimates accuracy for sites not yet sampled. The default,
+  `block = "pair"`, is unchanged and suits forecasts for the sampled sites.
+  Give both functions the same value: a bandwidth chosen with folds that
+  split sites, judged by folds that hold sites out, makes the model look
+  worse than it is.
+
+* `least_cost_paths()` with a `dem` no longer fails when two sites fall in
+  the same grid cell, or when too few cells along a path have elevation: the
+  path's length is then zero, or its planar length.
+
 # corridoR 0.2.0
 
 * The package description no longer starts with "Tools for", and file

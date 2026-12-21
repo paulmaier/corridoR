@@ -10,6 +10,7 @@ select_bandwidth(
   groups,
   weights = NULL,
   folds = 5,
+  block = c("pair", "site"),
   num.trees = 1000,
   min.node.size = c(1, 5, 10),
   seed = 12345
@@ -28,6 +29,20 @@ columns \code{from}, \code{to} and the features, as returned by
 
 \item{folds}{Number of cross-validation folds. Both directions of a pair
 (rows A to B and B to A) always fall in the same fold.}
+
+\item{block}{How rows are grouped into folds. \code{"pair"} (default) holds
+out pairs, which estimates accuracy for new pairs among sampled sites,
+the setting of a forecast for the same sites under future climate.
+\code{"site"} holds out sites: each fold leaves a share of the sites out of
+training, together with every pair that involves them, and predicts those
+pairs. This estimates accuracy for sites not yet sampled and is the
+stricter test, because pairs that share a site are not independent.
+Needs \code{from} and \code{to} columns.
+
+Use the same value here as in \code{\link[=fit_connectivity]{fit_connectivity()}}. Choosing a bandwidth
+with folds that split sites, and then judging the model with folds that
+hold whole sites out, lets the choice see the held-out sites and makes
+the model look worse than it is.}
 
 \item{num.trees}{Trees per forest.}
 

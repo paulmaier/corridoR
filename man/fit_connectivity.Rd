@@ -11,6 +11,7 @@ fit_connectivity(
   committees = c(1, 10, 50, 75, 100),
   neighbors = c(0, 1, 5, 7, 9),
   folds = 10,
+  block = c("pair", "site"),
   vif_threshold = 10,
   seed = 12345
 )
@@ -29,6 +30,10 @@ as they are and always kept.}
 \item{folds}{Number of cross-validation folds. When \code{data} has \code{from} and
 \code{to} columns, both directions of a pair always fall in the same fold, so
 a pair is never used to predict its own reverse.}
+
+\item{block}{\code{"pair"} (default) or \code{"site"}: whether folds hold out pairs
+or whole sites with every pair that involves them. See
+\code{\link[=select_bandwidth]{select_bandwidth()}}, which should be given the same value.}
 
 \item{vif_threshold}{Collinearity cutoff. \code{Inf} skips the VIF step.}
 

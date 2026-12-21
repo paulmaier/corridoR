@@ -39,6 +39,45 @@ out <- Sys.getenv("SIM_OUT", "inst/extdata")
 #   "valleys_warmer": the same with a stronger warming, which pushes many
 #     meadows outside today's range of moisture.
 scenario <- Sys.getenv("SIM_SCENARIO", "example")
+# SIM_TERRAIN (revision, with the valleys scenarios; unset leaves the terrain
+# as it was):
+#   "flat": relief cut to a tenth around the broad west-east profile, which
+#     keeps the climate gradient but leaves routes little reason to bend
+#   "passes1", "passes4": an impassable ridge between each of the two pairs of
+#     closely spaced valleys, from the western edge to the crest, crossed by
+#     one pass or by four
+#   "sierra": the terrain of the terrain simulations in the paper, built from a field description
+#     of the Yosemite toad's country and checked against the toad's resistance surface (see the
+#     terrain section). Built for a 100 m grid (SIM_RES=100). SIM_RELIEF scales the relief.
+#   "canyons": a first attempt at such terrain, kept for the record; too smooth, and its easy ground
+#     was not organized along streams. Modelled on the Yosemite toad's (Maier et al. 2022). A
+#     branching network of gentle valley floors, from which ridges rise more
+#     steeply with distance to sharp crests broken by saddles, and a resistance
+#     that rises tenfold for every 10 degrees of slope, as the toad's surface
+#     does. Built for a 100 m grid (SIM_RES=100), the toad's. At that grid the
+#     slope and resistance distributions and the route measures of the
+#     validation study are close to the toad's (see the terrain section).
+#     SIM_RELIEF scales the relief (default 1); 0.2 gives the same valley
+#     network in gentle terrain.
+# SIM_KERNEL (revision): multiplies the cost scale of gene flow (default 1);
+#   2 lets migrants reach about twice as far.
+# SIM_ROUTES (revision): which routes carry gene flow between two meadows.
+#   "best" (default): the route of least cost alone, as before.
+#   "all": every route, in proportion to how cheap it is. Each cell on the line
+#     midway between the two meadows stands for the cheapest route through it,
+#     and the pair's cost becomes a soft minimum over those routes: the least
+#     cost less tol x least cost x log(sum over routes of
+#     exp(-extra cost / (tol x least cost))). Routes within about tol of the
+#     least cost count nearly in full, so a pair joined by a wide valley or by
+#     several near-equal routes exchanges more migrants than its best route
+#     alone implies. SIM_ROUTE_TOL sets tol (default 0.1).
+sim_terrain <- Sys.getenv("SIM_TERRAIN", "")
+kernel_scale <- as.numeric(Sys.getenv("SIM_KERNEL", "1"))
+sim_routes <- Sys.getenv("SIM_ROUTES", "best")
+route_tol <- as.numeric(Sys.getenv("SIM_ROUTE_TOL", "0.1"))
+relief <- as.numeric(Sys.getenv("SIM_RELIEF", "1"))
+# drawn for every terrain option, so the three share all later random draws
+pass_u <- if (nzchar(sim_terrain)) runif(10) else NULL
 crs_local <- "+proj=tmerc +lat_0=0 +lon_0=0 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
 
 # ---- terrain ------------------------------------------------------------------
@@ -80,7 +119,193 @@ if (valleys) {
     valley <- pmax(valley, reach * exp(-((y - yc)^2) / (2 * 0.016^2)))
   }
 }
-dem <- setValues(r, elev) + smooth_noise(1800, 110) + smooth_noise(600, 35)
+gentle_noise <- smooth_noise(1800, 110) + smooth_noise(600, 35)
+dem <- setValues(r, elev) + gentle_noise
+if (sim_terrain == "canyons") {
+  # A branching drainage network: the routes of least cost from every cell to
+  # the western edge over a random cost field merge as streams do. The cost is
+  # lower along two trunk lines, so tributaries collect into two main valleys.
+  trunk_y <- function(y0) y0 + 0.035 * sin(8 * x + y0 * 10)
+  kf <- exp(values(smooth_noise(2500, 1.3))[, 1] + values(smooth_noise(500, 1.2))[, 1])
+  near_trunk <- pmin(abs(y - trunk_y(0.33)), abs(y - trunk_y(0.70)))
+  kf <- kf * (0.3 + 0.7 * (1 - exp(-(near_trunk / 0.012)^2)))
+  acc0 <- values(rast(gdistance::accCost(make_transition(setValues(r, kf), directions = 16),
+                                         xy[xy[, 1] == min(xy[, 1]), , drop = FALSE])))[, 1]
+  # each cell drains to the neighbour with the lowest accumulated cost; count the cells upstream
+  nc <- ncol(r); nr <- nrow(r); n <- ncell(r)
+  rowi <- (seq_len(n) - 1) %/% nc + 1; coli <- (seq_len(n) - 1) %% nc + 1
+  down <- rep(NA_integer_, n); best <- acc0
+  for (dr in -2:2) for (dc in -2:2) if ((dr != 0 || dc != 0) && (max(abs(dr), abs(dc)) == 1 || abs(dr) + abs(dc) == 3)) {
+    inside <- rowi + dr >= 1 & rowi + dr <= nr & coli + dc >= 1 & coli + dc <= nc
+    nb <- seq_len(n) + dr * nc + dc
+    better <- inside & acc0[ifelse(inside, nb, 1)] < best
+    down[better] <- nb[better]; best[better] <- acc0[nb[better]]
+  }
+  upstream <- rep(1, n)
+  for (i in order(acc0, decreasing = TRUE)) if (!is.na(down[i])) upstream[down[i]] <- upstream[down[i]] + upstream[i]
+  area_km2 <- upstream * (cell / 1000)^2
+  reach <- pmax(0, pmin(1, (crest - 0.02 - x) / 0.10))              # the network fades out below the crest
+  stream <- area_km2 >= 1 & reach > 0                                # streams draining at least 1 km2
+  size <- pmin(1, log(area_km2) / log(600)); size[!stream] <- NA     # 0 at a valley head, 1 for a 600 km2 trunk
+  # valley floors along the streams, wider for larger streams, which also sit
+  # in broader, deeper valleys
+  floor_cell <- rep(FALSE, n); deepen <- rep(0, n); floor_ix <- rep(0, n)
+  brk <- seq(0, 1, length.out = 7)
+  for (k in 1:6) {
+    cl <- stream & size >= brk[k]
+    if (!any(cl)) next
+    sz <- (brk[k] + brk[k + 1]) / 2
+    d <- values(distance(setValues(r, ifelse(cl, 1, NA))))[, 1]
+    wf <- 150 + 350 * sz
+    floor_cell <- floor_cell | d <= wf
+    deepen <- pmax(deepen, 450 * sz * exp(-(d / (1200 + 1800 * sz))^2))
+    floor_ix <- pmax(floor_ix, exp(-(d / (wf + cell))^2) * (0.5 + 0.5 * sz))
+  }
+  # ridges rise from the floors at 5 degrees, steepening to 26 degrees 1.5 km
+  # out, and vary in height along their length, which leaves saddles to cross
+  dfl <- values(distance(setValues(r, ifelse(floor_cell, 1, NA))))[, 1]
+  t0 <- tan(5 * pi / 180); t1 <- tan(26 * pi / 180); dd <- pmin(dfl, 1500)
+  rise <- t0 * dd + (t1 - t0) * dd^2 / (2 * 1500) + t1 * pmax(0, dfl - 1500)
+  rise <- rise * pmin(1.7, pmax(0.05, 1 + values(smooth_noise(1500, 0.8))[, 1]))
+  rough <- (values(smooth_noise(1500, 160))[, 1] + values(smooth_noise(600, 110))[, 1] + values(smooth_noise(250, 35))[, 1]) *
+    (0.3 + 0.7 * pmin(1, rise / 400))
+  dem <- setValues(r, base + relief * (rise + rough - deepen) * reach) + gentle_noise * setValues(r, 1 - reach)
+  valley <- floor_ix * reach
+}
+if (sim_terrain == "flat") {
+  trend <- setValues(r, base)
+  dem <- trend + 0.1 * (dem - trend)
+}
+# ridges between the valleys at 0.12 and 0.22 and between those at 0.50 and
+# 0.58, along the line midway between their floors, about 500 m thick and
+# open only at the passes (each about 1.4 km wide)
+wall <- rep(FALSE, length(x))
+if (sim_terrain %in% c("passes1", "passes4")) {
+  floor_y <- function(k) v0[k] + 0.04 * sin(2 * pi * 2.6 * x + 1.7 * k)
+  for (j in 1:2) {
+    kk <- list(c(1, 2), c(3, 4))[[j]]
+    mid <- (floor_y(kk[1]) + floor_y(kk[2])) / 2
+    u <- pass_u[(j - 1) * 5 + 1:4]
+    px <- if (sim_terrain == "passes1") 0.15 + 0.45 * u[1] else seq(0.08, 0.68, length.out = 4) + 0.04 * (u - 0.5)
+    open <- apply(abs(outer(x, px, "-")), 1, min) < 0.012
+    wall <- wall | (abs(y - mid) < 0.006 & x <= crest & !open)
+  }
+}
+if (sim_terrain == "sierra") {
+  # Terrain modelled on a field description of the Yosemite toad's country: high country cut by a
+  # few huge river gorges that cannot be crossed; streams that grow smaller, more numerous and more
+  # spread out toward their heads; ridges of peaks and saddles between them; steeper in the north,
+  # hillier in the low west; a crest closed but for a few passes; some high basins where headwaters
+  # meet in a meadow complex; and low-slope ground that lies along the streams, in lines. The stream
+  # network is laid out first, and the terrain is built around it.
+  sierra <- local({
+    n <- ncell(r); oct <- function(w, sd) values(smooth_noise(w, sd))[, 1]
+    base <- ifelse(west, 2000 + 1600 * (x / crest)^1.4, 3600 - 2000 * ((x - crest) / (1 - crest))^0.45)
+    ph <- runif(4, 0, 2 * pi)
+    trunk_y <- function(y0) y0 + 0.035 * sin(8 * x + y0 * 10) + 0.022 * sin(19 * x + ph[1 + (y0 > 0.5)]) + 0.012 * sin(41 * x + ph[3 + (y0 > 0.5)])
+    hi <- logistic((base - 2750) / 280)
+    # ---- uplands: ridges, peaks and saddles from fractal relief -----------------------------------
+    # rougher at high elevation (rock and peaks) than low (forested hills), steeper in the north than
+    # the south, and gentler in scattered high basins, where the country is more connected
+    hi <- logistic((base - 2750) / 280)
+    north <- 0.7 + 0.6 * y
+    basin <- 1 - 0.55 * hi * logistic(2.5 * oct(6000, 1))
+    big <- oct(3000, 130) + oct(1500, 90)
+    upland <- base + (big * (0.55 + 0.65 * hi) * basin + oct(700, 60) * (0.4 + 0.8 * hi)) * north
+    
+    # ---- streams: water follows the low ground to the western edge, or east of the crest to the eastern edge
+    up_r <- setValues(r, upland)
+    local <- values(up_r - focal(up_r, focalMat(up_r, 2000, "Gauss"), fun = "sum", na.policy = "omit", fillvalue = 0))[, 1]
+    kf <- exp(2.2 * local / sd(local, na.rm = TRUE))
+    kf[is.na(kf)] <- 1
+    near_trunk <- pmin(abs(y - trunk_y(0.33)), abs(y - trunk_y(0.70)))
+    downstream <- pmin(1, pmax(0, (0.55 - x) / 0.25))                        # the two trunk rivers form in the lower half
+    kf <- kf * (1 - 0.55 * downstream * exp(-(near_trunk / 0.012)^2))
+    kf <- kf * (1 + 200 * exp(-((x - crest) / 0.004)^2))                      # the crest is the divide
+    edge <- xy[xy[, 1] == min(xy[, 1]) | xy[, 1] == max(xy[, 1]), , drop = FALSE]
+    acc0 <- values(rast(gdistance::accCost(make_transition(setValues(r, kf), directions = 16), edge)))[, 1]
+    nc <- ncol(r); nr <- nrow(r)
+    rowi <- (seq_len(n) - 1) %/% nc + 1; coli <- (seq_len(n) - 1) %% nc + 1
+    down <- rep(NA_integer_, n); best <- acc0
+    for (dr in -2:2) for (dc in -2:2) if ((dr != 0 || dc != 0) && (max(abs(dr), abs(dc)) == 1 || abs(dr) + abs(dc) == 3)) {
+      inside <- rowi + dr >= 1 & rowi + dr <= nr & coli + dc >= 1 & coli + dc <= nc
+      nb <- seq_len(n) + dr * nc + dc
+      better <- inside & acc0[ifelse(inside, nb, 1)] < best
+      down[better] <- nb[better]; best[better] <- acc0[nb[better]]
+    }
+    ord_cells <- order(acc0, decreasing = TRUE)
+    upstream <- rep(1, n)
+    for (i in ord_cells) if (!is.na(down[i])) upstream[down[i]] <- upstream[down[i]] + upstream[i]
+    area_km2 <- upstream * (cell / 1000)^2
+    stream <- area_km2 >= 0.1                                            # every channel, down to gullies
+    water <- area_km2 >= 1.5                                         # streams that carry water through summer
+    # stream order (Strahler): 1 at a head; two reaches of the same order make the next order
+    sord <- integer(n); mx <- integer(n); cnt <- integer(n)
+    for (i in ord_cells[stream[ord_cells]]) {
+      o <- if (mx[i] == 0) 1L else if (cnt[i] >= 2) mx[i] + 1L else mx[i]
+      sord[i] <- o; j <- down[i]
+      if (!is.na(j) && stream[j]) { if (o > mx[j]) { mx[j] <- o; cnt[j] <- 1L } else if (o == mx[j]) cnt[j] <- cnt[j] + 1L }
+    }
+    omax <- max(sord)
+    
+    # ---- valleys carved along the streams: small and many at the heads, huge and few downstream ------
+    # depth and width grow with the area a stream drains, so a canyon tapers upstream
+    size <- pmin(1, pmax(0, log(area_km2 / 1.5) / log(400 / 1.5))); size[!water] <- NA
+    brk <- seq(0, 1, length.out = 11)
+    incision <- rep(0, n); inc_big <- rep(0, n); dstream <- rep(Inf, n)
+    # meadow complexes: a few high basins where headwater streams come together; gentle, wet and well connected
+    cand_c <- which(water & area_km2 >= 4 & area_km2 <= 40 & base > 2850 & west & x < crest - 0.05 & y > 0.1 & y < 0.9)
+    centres <- integer(0)
+    if (length(cand_c)) for (c0 in cand_c[sample.int(length(cand_c))]) {
+      if (length(centres) >= 3) break
+      if (!length(centres) || min(sqrt(colSums((t(xy[centres, , drop = FALSE]) - xy[c0, ])^2))) > 9000) centres <- c(centres, c0)
+    }
+    wc <- rep(0, n)
+    for (c0 in centres) wc <- pmax(wc, exp(-(((xy[, 1] - xy[c0, 1])^2 + (xy[, 2] - xy[c0, 2])^2) / 1800^2)))
+    flat <- 1 - 0.85 * wc
+    # distance to the streams that carry water through summer (those draining at least 1.5)
+    dwater <- values(distance(setValues(r, ifelse(water, 1, NA))))[, 1]
+    dgully <- values(distance(setValues(r, ifelse(stream, 1, NA))))[, 1]
+    for (k in 1:10) {
+      cl <- water & size >= brk[k]
+      if (!any(cl)) next
+      sz <- (brk[k] + brk[k + 1]) / 2
+      d <- values(distance(setValues(r, ifelse(cl, 1, NA))))[, 1]
+      Dk <- (20 + 1100 * sz^2.2) * 1; Wk <- (150 + 1150 * sz^1.3) * 1; Fk <- 60 + 220 * 4 * sz * (1 - sz)                          # floors are widest on mid-sized streams
+      incision <- pmax(incision, Dk * pmin(1, pmax(0, 1 - (d - Fk) / Wk)))
+      if (sz >= 0.55) inc_big <- pmax(inc_big, Dk * pmin(1, pmax(0, 1 - (d - Fk) / Wk)))
+      dstream <- pmin(dstream, pmax(0, d - Fk))
+    }
+    # fine relief: rock and broken ground away from streams, most at high elevation; smooth near water
+    away <- 1 - exp(-dwater / 400)
+    # fine relief follows the drainage: every slope falls toward its nearest channel, so low-slope ground
+    # lies along the channels, in lines; a little unorganized roughness is added on top
+    fine <- (tan(17 * pi / 180) * pmin(dgully, 160) * (0.6 + 0.6 * hi) * (0.3 + 0.7 * away) +
+             (oct(170, 18) + oct(100, 10)) * (0.5 + 0.5 * hi)) * north
+    # ridges rise from the water, gently at first and then steeply, to crests and peaks whose height
+    # varies along the ridge (which leaves saddles); high country is steep and jagged, low country hilly
+    t0 <- tan(4 * pi / 180); t1 <- tan(20 * pi / 180); dd <- pmin(dwater, 1200)
+    rise <- t0 * dd + (t1 - t0) * dd^2 / (2 * 1200) + t1 * pmax(0, dwater - 1200)
+    rise <- rise * pmin(1.7, pmax(0.05, 1 + oct(1500, 0.8))) * (0.25 + 0.4 * hi) * north * basin
+    elev <- base + relief * ((upland - base) * (1 - 0.6 * wc) + (rise + fine) * flat - incision * north * (1 - 0.6 * wc) * ifelse(west, 1, 0.35))
+    dem <- setValues(r, elev); names(dem) <- "elevation"
+    
+    
+    knob <- values(dem - focal(dem, 11, mean, na.policy = "omit", na.rm = TRUE))[, 1]
+    bare <- logistic((knob - 15) / 10) * (0.5 + (1 - 0.5) * hi)
+      # plus scattered outcrops, slabs and talus, more of them in the high country
+    outcrop <- logistic((oct(120, 1) + 0.7 * oct(250, 1) - 1.2 + 0.6 * hi) / 0.2)
+    wet <- pmax(exp(-dwater / 250), 0.85 * wc)                              # water is where the streams and the meadow complexes are
+    rock <- pmin(1, pmax(bare, outcrop)) * (1 - 0.9 * exp(-dwater / 200)) * (1 - wc)   # none along the streams and meadows
+    passes <- sort(runif(4, 0.08, 0.92))
+    near_pass <- apply(abs(outer(y, passes, "-")), 1, min) < 0.02
+    driver <- values(distance(setValues(r, ifelse(water & !is.na(size) & size >= 0.8, 1, NA))))[, 1]
+    bigriver <- driver < 200                                               # the largest rivers and their gorge bottoms cannot be crossed
+    list(dem = dem, wet = wet, rock = rock, closed = (abs(x - crest) < 0.012 & !near_pass) | bigriver,
+         driver = driver, inc_big = inc_big, centres = centres)
+  })
+  dem <- sierra$dem; valley <- sierra$wet
+}
 names(dem) <- "elevation"
 slope <- terrain(dem, "slope", unit = "degrees")
 slope <- focal(slope, 3, mean, na.policy = "only", na.rm = TRUE)
@@ -109,6 +334,15 @@ temp_now <- 33 - 6.4 * dem / 1000 + 1.5 * (1 - shadow) + smooth_noise(4000, 0.4)
 temp_fut <- temp_now + if (warmer) 6.5 else 4.2
 forest <- clamp(0.9 * logistic(-(dem - 2800) / 260) * (0.6 + 0.4 * shadow) + smooth_noise(1200, 0.12), 0, 1)
 
+if (sim_terrain == "sierra") {
+  # water is where the streams and meadow complexes are, fed by the snow of the country around; forest
+  # holds some moisture away from them, bare high ground none
+  supply <- function(s) 0.6 * focal(s, focalMat(s, 1500, "Gauss"), fun = "sum", na.policy = "omit", fillvalue = 0) + 150
+  wet_r <- setValues(r, sierra$wet)
+  runoff_now <- supply(snow_now) * (wet_r + 0.25 * forest) + 5
+  runoff_fut <- supply(snow_fut) * (wet_r + 0.25 * forest) + 5
+  moisture_now <- log(20 + runoff_now); moisture_fut <- log(20 + runoff_fut)
+}
 env <- c(snow_now, runoff_now, moisture_now, temp_now, slope, forest)
 names(env) <- c("snowpack", "runoff", "moisture", "summer_temp", "slope", "forest")
 env_future <- c(snow_fut, runoff_fut, moisture_fut, temp_fut, slope, forest)
@@ -126,16 +360,40 @@ if (valleys) {
   dry <- function(m) clamp((mrng[[2]] - m) / (mrng[[2]] - mrng[[1]]), 0, 1.5)
   resistance <- 0.35 * res_slope + 0.05 * res_cover + 0.6 * (1 + 199 * dry(moisture_now)^3)
   resistance_fut <- 0.35 * res_slope + 0.05 * res_cover + 0.6 * (1 + 199 * dry(moisture_fut)^3)
+  if (sim_terrain == "sierra") {
+    # The surface given to the analysis ("resistance_slope" in the landscape file) is slope and bare
+    # rock, like the toad's published slope-and-vegetation surface. The true surface is slope and
+    # dryness: ground grows exponentially harder away from water, most of all in the high country.
+    res_slope <- clamp(10^(0.95 + 0.1 * slope + 1.5 * setValues(r, sierra$rock)), 1, 5e5)
+    resistance <- clamp(10^(1.45 + 0.1 * slope + 1.6 * dry(moisture_now)), 1, 5e5)
+    resistance_fut <- clamp(10^(1.45 + 0.1 * slope + 1.6 * dry(moisture_fut)), 1, 5e5)
+  }
+  if (sim_terrain == "canyons") {
+    # tenfold for every 10 degrees of slope, as in the toad's surface, and held
+    # just under the barrier value, so that no ground is impassable; in the true
+    # surface the driest ground today costs ten times more than the wettest
+    res_slope <- clamp(10^(1.45 + 0.1 * slope), 1, 5e5)
+    resistance <- clamp(res_slope * 10^dry(moisture_now), 1, 5e5)
+    resistance_fut <- clamp(res_slope * 10^dry(moisture_fut), 1, 5e5)
+  }
 }
 # the escarpment is impassable except at three passes over the crest
 passes <- c(0.18, 0.5, 0.83)
 near_pass <- setValues(r, apply(abs(outer(y, passes, "-")), 1, min) < 0.03)
-ridge <- slope > 33 & !near_pass
+ridge <- (slope > 33 & !near_pass) | setValues(r, wall)
+if (sim_terrain == "canyons") ridge <- setValues(r, FALSE)             # steep ground is costly there, not closed
+if (sim_terrain == "sierra") {
+  # cliffs, the crest away from its passes, and the largest rivers are closed: set just under the
+  # barrier value, so that no meadow is cut off and no route is found through them
+  ridge <- setValues(r, FALSE)
+  shut <- slope >= 40 | setValues(r, sierra$closed)
+  resistance[shut] <- 5e5; resistance_fut[shut] <- 5e5; res_slope[shut] <- 5e5
+}
 resistance[ridge] <- 1e6; resistance_fut[ridge] <- 1e6; res_slope[ridge] <- 1e6; res_cover[ridge] <- 1e6
 names(resistance) <- "resistance"; names(res_slope) <- "resistance_slope"; names(res_cover) <- "resistance_cover"
 
 # ---- meadows: 14 in the foothills, 52 on the western slope, 14 east of the crest ----
-ok <- values(slope)[, 1] < 9 & values(dem)[, 1] < 3450 & y > 0.05 & y < 0.95 & x > 0.04 & x < 0.97
+ok <- values(slope)[, 1] < 9 & values(dem)[, 1] < 3450 & y > 0.05 & y < 0.95 & x > 0.04 & x < 0.97 & !wall
 el <- values(dem)[, 1]
 place <- function(cand, n, gap, have = integer(0)) {
   pick <- have
@@ -149,10 +407,33 @@ pick <- place(which(ok & !west & el > 1700), 14, 2200)
 pick <- place(which(ok & west & el > 1000 & el < 1500 & x < 0.3), 14, 3000, pick)
 west_ok <- which(ok & west & el >= 1500)
 if (valleys) {                                                        # most meadows sit on valley floors
-  pick <- place(west_ok[valley[west_ok] > 0.6], 38, 2000, pick)
+  pick <- place(west_ok[valley[west_ok] > if (sim_terrain == "canyons") 0.3 else 0.6], 38, 2000, pick)
   pick <- place(west_ok, 80 - length(pick), 2500, pick)
 } else {
   pick <- place(west_ok, 52, 3000, pick)
+}
+if (sim_terrain == "sierra") {
+  # meadows lie on wet, gentle ground between the main gorges, never down in them, and in clusters
+  suit <- ok & !sierra$closed & sierra$wet > 0.6 & sierra$driver > 1500 & sierra$inc_big < 60
+  dist_to <- function(cells, c0) sqrt((xy[cells, 1] - xy[c0, 1])^2 + (xy[cells, 2] - xy[c0, 2])^2)
+  place_clusters <- function(cand, n_tot, centres, n_new, spacing, radius, gap) {
+    cen <- centres
+    for (c0 in cand[sample.int(length(cand))]) {
+      if (length(cen) >= length(centres) + n_new) break
+      if (!length(cen) || min(dist_to(cen, c0)) > spacing) cen <- c(cen, c0)
+    }
+    pick <- integer(0)
+    for (round in 1:8) for (c0 in cen) {                       # deal meadows to the clusters in turn
+      if (length(pick) >= n_tot) break
+      near <- setdiff(cand[dist_to(cand, c0) < radius], pick)
+      if (length(pick) && length(near)) near <- near[vapply(near, function(z) min(dist_to(pick, z)) > gap, logical(1))]
+      if (length(near)) pick <- c(pick, near[sample.int(length(near), 1)])
+    }
+    pick
+  }
+  pick_e <- place_clusters(which(suit & !west & el > 1700), 14, integer(0), 4, 5000, 2000, 700)
+  pick_w <- place_clusters(which(suit & west), 80 - length(pick_e), sierra$centres, 16 - length(sierra$centres), 6000, 2500, 700)
+  pick <- c(pick_e, pick_w)
 }
 pick <- pick[order(xy[pick, 1])]
 sites <- st_as_sf(data.frame(site = sprintf("M%02d", seq_along(pick)), xy[pick, , drop = FALSE]),
@@ -160,7 +441,7 @@ sites <- st_as_sf(data.frame(site = sprintf("M%02d", seq_along(pick)), xy[pick, 
 sites$elevation <- round(extract(dem, vect(sites))[, 2])
 sxy <- st_coordinates(sites); sx <- sxy[, 1] / 60000; sy <- sxy[, 2] / 40000
 canyon_y <- function(y0, x) y0 + 0.035 * sin(8 * x + y0 * 10)          # canyon centerlines
-high <- sites$elevation >= 2350 | sx > 0.82 + 0.025 * sin(2 * pi * 1.4 * sy + 1)
+high <- sites$elevation >= (if (sim_terrain == "sierra") 2750 else 2350) | sx > 0.82 + 0.025 * sin(2 * pi * 1.4 * sy + 1)
 sites$lineage <- ifelse(high, ifelse(sy > canyon_y(0.70, sx), "North", "East"),
                         ifelse(sy > canyon_y(0.33, sx), "West", "South"))
 # A meadow surrounded by another lineage looks odd on a map; swap the most
@@ -184,6 +465,22 @@ pair_cost <- function(tr) {
   acc <- accumulated_cost(tr, sites)
   cm <- sapply(sites$site, function(i) extract(acc[[i]], vect(sites))[, 2])
   dimnames(cm) <- list(sites$site, sites$site)
+  if (sim_routes == "all") {
+    # soft minimum over the routes that cross the line midway between two
+    # meadows (see SIM_ROUTES above). The line spans the landscape and is
+    # sampled every half cell, so that every route crosses a sampled cell.
+    av <- values(acc); pxy <- st_coordinates(sites); half <- res(acc)[1] / 2
+    tt <- seq(-75000, 75000, by = half)
+    for (i in 1:(nrow(pxy) - 1)) for (j in (i + 1):nrow(pxy)) {
+      a <- pxy[i, ]; b <- pxy[j, ]; D <- sqrt(sum((b - a)^2)); mid <- (a + b) / 2
+      u <- c(-(b - a)[2], (b - a)[1]) / D
+      cl <- unique(cellFromXY(acc, cbind(mid[1] + tt * u[1], mid[2] + tt * u[2])))
+      s <- av[cl[!is.na(cl)], i] + av[cl[!is.na(cl)], j]; s <- s[is.finite(s)]
+      if (!length(s)) next
+      tau <- route_tol * min(s)
+      cm[i, j] <- cm[j, i] <- min(s) - tau * log(sum(exp(-(s - min(s)) / tau)))
+    }
+  }
   cm
 }
 cost <- pair_cost(tr)
@@ -197,7 +494,7 @@ lin <- sites$lineage
 beta <- c(West = 1.3, South = 1.4, North = 1.1, East = 1.2)[lin]
 wmax <- max(wet)
 stress <- function(w) pmax(0, (wmax - w) / sd(wet))
-cost_scale <- quantile(cost[is.finite(cost) & cost > 0], 0.12)
+cost_scale <- quantile(cost[is.finite(cost) & cost > 0], 0.12) * kernel_scale
 kernel <- function(cost) {                                           # m[i, j]: into i from j
   b <- exp(-cost / cost_scale)
   b[!is.finite(b)] <- 0
@@ -291,8 +588,10 @@ wet_f <- extract(moisture_fut, vect(sites))[, 2]
 base_fut <- base
 if (valleys) base_fut <- kernel(pair_cost(make_transition(resistance_fut, barrier = 1e6)))  # drier ground costs more
 raw_fut <- pull(wet_f, base_fut); diag(raw_fut) <- 0
-saveRDS(list(migration_now = raw_now * k_mig, migration_future = raw_fut * k_mig, wet = wet,
-             wet_future = wet_f, beta = beta, scenario = scenario,
-             outside_range = mean(wet_f < min(wet) | wet_f > max(wet))),
+saveRDS(c(list(migration_now = raw_now * k_mig, migration_future = raw_fut * k_mig, wet = wet,
+               wet_future = wet_f, beta = beta, scenario = scenario,
+               outside_range = mean(wet_f < min(wet) | wet_f > max(wet))),
+          if (nzchar(sim_terrain)) list(terrain = sim_terrain, relief = relief, routes = sim_routes,
+                                        route_tol = route_tol, cost = cost)),
         if (out == "inst/extdata") "data-raw/simulation_truth.rds" else file.path(out, "simulation_truth.rds"))
 message("done")
