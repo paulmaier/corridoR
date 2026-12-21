@@ -24,6 +24,17 @@ test_that("paths avoid barriers and corridors are weighted 0 to 1", {
   expect_equal(max(v2), 1)
 })
 
+test_that("paths between sites in one cell, or over missing elevation, have a length", {
+  w <- small_world()
+  tr <- make_transition(w$r, barrier = 1e6)
+  s2 <- rbind(w$sites, sf::st_as_sf(data.frame(site = "w2", x = 520, y = 2510), coords = c("x", "y"),
+                                    crs = sf::st_crs(w$sites)))
+  p <- least_cost_paths(tr, s2, pairs = data.frame(from = "w", to = "w2"), dem = w$r * 0 + 100)
+  expect_true(is.finite(p$length) && p$length >= 0)
+  line <- sf::st_linestring(rbind(c(0, 0), c(300, 400)))
+  expect_equal(corridoR:::surface_length(line, w$r * NA), 500)    # planar when elevation is missing
+})
+
 test_that("corridor_extract gives weighted means and sums", {
   w <- small_world()
   tr <- make_transition(w$r, barrier = 1e6)
